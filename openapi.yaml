@@ -1,0 +1,342 @@
+openapi: 3.0.3
+info:
+  title: ATH Móvil Partner Split (proposed extension)
+  version: 0.1.0
+  description: |
+    A proposal for one addition to the ATH Móvil Payment Button API
+    (https://github.com/evertec/ATHM-Payment-Button-API): let an **integration partner** (a platform that builds
+    ATH Móvil into its software) receive a fee on a payment, with **one approval by the customer** and the money
+    split between two ATH Business accounts at authorization.
+
+    Everything that exists today stays the same. The extension adds:
+    - an optional `partner` object on `POST /payment` (with an `X-Partner-Key` header),
+    - `partnerFee`, `merchantNet` and `partner` on `findPayment`, `authorization` and the webhook,
+    - an optional `refundPartnerFee` on `POST /refund`,
+    - merchant consent (`/partner/link`, `/partner/unlink`) and a partner fee report (`/partner/fees`).
+
+    The sandbox server implements all of it (plus `POST /sandbox/approve`, which plays the customer approving in
+    the app). This is a proposal by GANA Consulting; it is not an Evertec product.
+  contact:
+    name: GANA Consulting
+    email: info@ganaconsulting.com
+    url: https://ganaconsulting.com
+servers:
+  - url: '{sandbox}'
+    description: The sandbox (see README for its address)
+    variables:
+      sandbox:
+        default: https://ganaconsulting.com/projects/athm-partner-split-api/sandbox
+tags:
+  - name: Payments
+    description: ATH Móvil's existing ecommerce calls, with the proposed partner fields added.
+  - name: Partner
+    description: New calls for merchant consent and the partner's fee report.
+  - name: Sandbox
+    description: Exists only in the sandbox.
+paths:
+  /api/business-transaction/ecommerce/payment:
+    post:
+      tags: [Payments]
+      summary: Open a payment ticket (optionally with a partner fee)
+      description: |
+        Same request as today. Adding `partner` asks ATH Móvil to pay `feeAmount` of this payment to the partner's
+        account at authorization; the merchant receives `total - feeAmount`. The customer approves `total`, once.
+        Requires: the partner proves itself with `X-Partner-Key`; the merchant has linked this partner; the fee is
+        more than 0, less than `total`, and within the merchant's `maxFeePercent`.
+      parameters:
+        - in: header
+          name: X-Partner-Key
+          required: false
+          description: Required when `partner` is sent. The partner's secret key, issued by ATH Móvil.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PaymentRequest' }
+            example:
+              env: production
+              publicToken: sandbox-merchant-public-0001
+              total: 185.00
+              subtotal: 185.00
+              tax: 0
+              phoneNumber: '7875551234'
+              metadata1: RO-1-00000042
+              metadata2: 'shop:12:ro:42'
+              items:
+                - { name: RO-1-00000042, description: Brake service, quantity: '1', price: 185.00, tax: 0, metadata: null }
+              partner: { partnerId: MYSHOP-0001, feeAmount: 0.93 }
+      responses:
+        '200':
+          description: Ticket opened (status OPEN). The customer's ATH Móvil app is asked to approve `total`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: success }
+                  data:
+                    type: object
+                    properties:
+                      ecommerceId: { type: string }
+                      auth_token: { type: string, description: Bearer token for /authorization }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/business-transaction/ecommerce/business/findPayment:
+    post:
+      tags: [Payments]
+      summary: Read a ticket (now with the split)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ecommerceId, publicToken]
+              properties:
+                ecommerceId: { type: string }
+                publicToken: { type: string }
+      responses:
+        '200':
+          description: The ticket.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: success }
+                  data: { $ref: '#/components/schemas/Ticket' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/business-transaction/ecommerce/authorization:
+    post:
+      tags: [Payments]
+      summary: Take the money and split it
+      description: |
+        Same call as today (Bearer `auth_token`, empty body) on a CONFIRM ticket. With a partner, ATH Móvil credits
+        `merchantNet` to the merchant and `partnerFee` to the partner's account, from the one approved payment.
+      security: [ { ticketToken: [] } ]
+      responses:
+        '200':
+          description: COMPLETED, with `referenceNumber` and the split.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: success }
+                  data: { $ref: '#/components/schemas/Ticket' }
+              example:
+                status: success
+                data:
+                  ecommerceStatus: COMPLETED
+                  ecommerceId: b38dac0efe7bb286e40e38e4
+                  referenceNumber: SBX261212606865040
+                  total: '185.00'
+                  totalRefundedAmount: '0.00'
+                  partnerFee: '0.93'
+                  merchantNet: '184.07'
+                  partner: { partnerId: MYSHOP-0001, partnerName: My Shop by Complete Shop Manager, feeAmount: '0.93', feeRefunded: '0.00' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/business-transaction/ecommerce/business/cancel:
+    post:
+      tags: [Payments]
+      summary: Cancel an open ticket (unchanged)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ecommerceId, publicToken]
+              properties:
+                ecommerceId: { type: string }
+                publicToken: { type: string }
+      responses:
+        '200': { description: '"Payment Cancelled."' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/business-transaction/ecommerce/refund:
+    post:
+      tags: [Payments]
+      summary: Refund (optionally giving back the partner's fee in proportion)
+      description: |
+        Same request as today. `refundPartnerFee: true` takes the partner's share of the refund from the partner,
+        in proportion to the amount refunded; the last refund of a payment takes whatever fee is left.
+        Example: $185.00 with a $0.93 fee; refund $92.50 → $0.47 from the partner, $92.03 from the merchant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [publicToken, privateToken, referenceNumber, amount]
+              properties:
+                publicToken: { type: string }
+                privateToken: { type: string }
+                referenceNumber: { type: string }
+                amount: { type: string, example: '92.50' }
+                message: { type: string, maxLength: 50 }
+                refundPartnerFee: { type: boolean, default: false, description: Proposed. }
+      responses:
+        '200':
+          description: The refund and the payment after it.
+          content:
+            application/json:
+              example:
+                status: success
+                data:
+                  refund: { transactionType: REFUND, status: COMPLETED, refundedAmount: '92.50', partnerFeeRefunded: '0.47', merchantRefunded: '92.03', referenceNumber: SBXR26121212345678 }
+                  originalTransaction: { ecommerceStatus: COMPLETED, total: '185.00', totalRefundedAmount: '92.50', partnerFee: '0.93' }
+        '400': { $ref: '#/components/responses/Error' }
+  /api/business-transaction/partner/link:
+    post:
+      tags: [Partner]
+      summary: The merchant consents to a partner (proposed)
+      description: |
+        In production this is a screen in the ATH Business app, or a "Connect with ATH Móvil" page the partner sends
+        the merchant to. The merchant sees the partner's name and the most it may take (`maxFeePercent`), and accepts.
+        The sandbox takes the merchant's two keys instead of a screen.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [publicToken, privateToken, partnerId, maxFeePercent]
+              properties:
+                publicToken: { type: string }
+                privateToken: { type: string }
+                partnerId: { type: string, example: MYSHOP-0001 }
+                maxFeePercent: { type: number, example: 1.0 }
+      responses:
+        '200': { description: 'Linked: { partnerId, partnerName, maxFeePercent, linked: true }' }
+  /api/business-transaction/partner/unlink:
+    post:
+      tags: [Partner]
+      summary: The merchant withdraws its consent (proposed)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [publicToken, privateToken, partnerId]
+              properties:
+                publicToken: { type: string }
+                privateToken: { type: string }
+                partnerId: { type: string }
+      responses:
+        '200': { description: 'Unlinked: { partnerId, linked: false }. Later payments cannot carry this partner''s fee.' }
+  /api/business-transaction/partner/fees:
+    post:
+      tags: [Partner]
+      summary: The partner's fee report (proposed)
+      parameters:
+        - in: header
+          name: X-Partner-Key
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [partnerId]
+              properties:
+                partnerId: { type: string }
+                fromDate: { type: string, format: date }
+                toDate: { type: string, format: date }
+      responses:
+        '200':
+          description: Each completed payment with a fee, and totals.
+          content:
+            application/json:
+              example:
+                status: success
+                data:
+                  partnerId: MYSHOP-0001
+                  payments: [ { referenceNumber: SBX261212606865040, businessName: Taller Demo PR, total: '185.00', partnerFee: '0.93', partnerFeeRefunded: '0.47' } ]
+                  totals: { partnerFees: '0.93', partnerFeesRefunded: '0.47', net: '0.46' }
+  /sandbox/approve:
+    post:
+      tags: [Sandbox]
+      summary: Play the customer approving in the ATH Móvil app (sandbox only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ecommerceId]
+              properties:
+                ecommerceId: { type: string }
+      responses:
+        '200': { description: 'The ticket is now CONFIRM.' }
+components:
+  securitySchemes:
+    ticketToken:
+      type: http
+      scheme: bearer
+      description: The `auth_token` returned by /payment.
+  responses:
+    Error:
+      description: ATH Móvil's error envelope.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              status: { type: string, example: error }
+              message: { type: string }
+              errorcode: { type: string, description: 'BTRA_… as today; PTNR_… for the proposed partner errors; SBX_… sandbox only' }
+              data: { nullable: true }
+  schemas:
+    PaymentRequest:
+      type: object
+      required: [publicToken, total, phoneNumber]
+      properties:
+        env: { type: string, example: production }
+        publicToken: { type: string }
+        timeout: { type: integer, minimum: 120, maximum: 600 }
+        total: { type: number, minimum: 1.0, maximum: 1500.0 }
+        subtotal: { type: number }
+        tax: { type: number }
+        metadata1: { type: string, maxLength: 40 }
+        metadata2: { type: string, maxLength: 40 }
+        items: { type: array, items: { type: object } }
+        phoneNumber: { type: string, example: '7875551234' }
+        partner:
+          type: object
+          description: Proposed. Omit it and the payment works exactly as today.
+          required: [partnerId, feeAmount]
+          properties:
+            partnerId: { type: string, example: MYSHOP-0001 }
+            feeAmount: { type: number, example: 0.93, description: 'More than 0, less than total, within the merchant''s maxFeePercent.' }
+    Ticket:
+      type: object
+      properties:
+        ecommerceStatus: { type: string, enum: [OPEN, CONFIRM, COMPLETED, CANCEL] }
+        ecommerceId: { type: string }
+        referenceNumber: { type: string, nullable: true }
+        businessName: { type: string }
+        transactionDate: { type: string, nullable: true }
+        subTotal: { type: string, nullable: true }
+        tax: { type: string, nullable: true }
+        total: { type: string }
+        totalRefundedAmount: { type: string }
+        metadata1: { type: string }
+        metadata2: { type: string }
+        items: { type: array, items: { type: object } }
+        partnerFee: { type: string, description: 'Proposed. 0.00 without a partner.' }
+        merchantNet: { type: string, description: 'Proposed. total - partnerFee.' }
+        partner:
+          nullable: true
+          description: Proposed.
+          type: object
+          properties:
+            partnerId: { type: string }
+            partnerName: { type: string }
+            feeAmount: { type: string }
+            feeRefunded: { type: string }

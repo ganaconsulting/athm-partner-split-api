@@ -1,0 +1,13 @@
+Options -Indexes
+
+RewriteEngine On
+
+# Pass the Authorization header through to PHP (Apache strips it by default): /authorization needs it
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+# Never serve these files directly
+RewriteRule ^(config\.php|config\.sample\.php|schema\.sql)$ - [F,L]
+
+# Every other request goes to the sandbox
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^ index.php [L,QSA]
